@@ -1,0 +1,91 @@
+name: scoop-pr-check
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/scoop-pr-check.yml'
+      - '.github/workflows/update.yml'
+      - 'scripts/render.py'
+      - 'bucket/causari.json'
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    if: ${{ github.repository == 'croviatrust/scoop-bucket' && github.event.pull_request.number == 1 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/scoop-release-api-auth' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Confirm current v0.5.0 manifest
+        shell: bash
+        run: |
+          echo '6a571eedddb1afbd52cfc40400f718fa3d3af7503d9d534491108b3c2234f55f  bucket/causari.json' | sha256sum -c -
+      - name: Render with Actions job token
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/render.py
+      - name: Check manifest stayed unchanged
+        shell: bash
+        run: |
+          echo '6a571eedddb1afbd52cfc40400f718fa3d3af7503d9d534491108b3c2234f55f  bucket/causari.json' | sha256sum -c -
+          git diff --exit-code -- bucket/causari.json
+
+  install:
+    needs: render
+    if: ${{ success() && github.repository == 'croviatrust/scoop-bucket' && github.event.pull_request.number == 1 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/scoop-release-api-auth' }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify published manifest and install with Scoop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifestPath = Join-Path $PWD 'bucket\causari.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.version -cne '0.5.0' -or
+              $manifest.url -cne 'https://github.com/croviatrust/causari/releases/download/v0.5.0/causari-v0.5.0-x86_64-pc-windows-msvc.zip' -or
+              $manifest.hash -cne '075bd9c382355b306c03a1cca2a630fb31b279a2c8dd140b650845c88305be90' -or
+              @($manifest.bin).Count -ne 2 -or $manifest.bin[0] -cne 'causari.exe' -or $manifest.bin[1] -cne 're.exe') {
+            throw 'Unexpected v0.5.0 manifest; stop before installation.'
+          }
+          if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            throw 'Expected a clean runner, not an existing Scoop installation.'
+          }
+          $scoopDir = Join-Path $env:RUNNER_TEMP 'scoop-pr-ci'
+          $globalDir = Join-Path $env:RUNNER_TEMP 'scoop-pr-global'
+          $env:XDG_CONFIG_HOME = Join-Path $env:RUNNER_TEMP 'scoop-pr-config'
+          $installer = Join-Path $env:RUNNER_TEMP 'scoop-pr-install.ps1'
+          Set-ExecutionPolicy RemoteSigned -Scope Process -Force
+          Invoke-RestMethod -Uri 'https://get.scoop.sh' -OutFile $installer
+          $global:LASTEXITCODE = 0
+          & $installer -RunAsAdmin -ScoopDir $scoopDir -ScoopGlobalDir $globalDir
+          if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Scoop bootstrap failed.' }
+          $env:SCOOP = $scoopDir
+          $shimDir = Join-Path $scoopDir 'shims'
+          $env:Path = "$shimDir;$env:Path"
+          $scoop = Join-Path $shimDir 'scoop.ps1'
+          if (-not (Test-Path -LiteralPath $scoop)) { throw 'Fresh Scoop shim missing.' }
+          $global:LASTEXITCODE = 0
+          & $scoop install $manifestPath
+          if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Scoop package install failed.' }
+          foreach ($name in @('causari.exe','re.exe')) {
+            $exe = Join-Path $shimDir $name
+            if (-not (Test-Path -LiteralPath $exe)) { throw "Missing shim: $name" }
+            $output = & $exe --version
+            if (-not $? -or $LASTEXITCODE -ne 0) { throw "Version command failed: $name" }
+            $actual = ($output -join "`n").Trim()
+            if ($actual -cnotmatch '^(causari|re)\s+0\.5\.0$') { throw "Unexpected version: $name" }
+            Write-Output "$name reports $actual"
+          }

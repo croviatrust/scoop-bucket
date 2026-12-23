@@ -9,21 +9,35 @@ library only.
     python3 scripts/render.py v0.2.0     # a specific tag
 """
 import json
+import os
 import sys
 import urllib.request
 
 REPO = "croviatrust/causari"
 TARGET = "x86_64-pc-windows-msvc"
+LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+
+
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def get(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "causari-scoop-bucket"})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    headers = {"User-Agent": "causari-scoop-bucket"}
+    open_url = urllib.request.urlopen
+    if url == LATEST_RELEASE_API and (token := os.environ.get("GITHUB_TOKEN")):
+        headers["Authorization"] = f"Bearer {token}"
+        open_url = urllib.request.build_opener(RejectRedirect()).open
+    req = urllib.request.Request(url, headers=headers)
+    with open_url(req, timeout=60) as r:
         return r.read()
 
 
 def main() -> int:
-    tag = sys.argv[1] if len(sys.argv) > 1 else json.loads(get(f"https://api.github.com/repos/{REPO}/releases/latest"))["tag_name"]
+    tag = sys.argv[1] if len(sys.argv) > 1 else json.loads(get(LATEST_RELEASE_API))["tag_name"]
+    if not isinstance(tag, str) or not tag.strip():
+        raise SystemExit("invalid release tag")
     version = tag.lstrip("v")
     base = f"https://github.com/{REPO}/releases/download/{tag}"
     sums = {}
@@ -38,6 +52,8 @@ def main() -> int:
             break
     if not name:
         raise SystemExit(f"no Windows archive in SHA256SUMS.txt of {tag}")
+    if len(sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+        raise SystemExit(f"invalid Windows archive checksum in {tag}")
     both = name.startswith("causari-")
     manifest = {
         "version": version,
