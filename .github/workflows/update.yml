@@ -22,7 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: render
-        run: python3 scripts/render.py ${{ inputs.tag }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            python3 scripts/render.py "$RELEASE_TAG"
+          else
+            python3 scripts/render.py
+          fi
       - name: commit if changed
         run: |
           if git diff --quiet; then echo "manifest unchanged"; exit 0; fi
